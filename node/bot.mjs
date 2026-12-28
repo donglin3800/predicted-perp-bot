@@ -15,7 +15,7 @@ const STATE_FILE = process.env.STATE_FILE || `./bot-state-${MODE}.json`;
 const CLIP_FRAC = 0.02;        // one order clip: 2% of equity
 const MAX_POS_FRAC = 0.08;     // per-symbol cap: 8% of equity
 const MAX_TOTAL_FRAC = 0.40;   // total exposure cap: 40% of equity
-const FORCE_TRADE_MS = 6 * 3600e3; // guarantee fills: small clip if idle this long
+const FORCE_TRADE_MS = Math.max(0.5, Number(process.env.FORCE_TRADE_HOURS) || 3) * 3600e3; // guarantee fills if idle this long
 const DAY_MS = 86400e3;
 
 if (!API_KEY) throw new Error('CT_API_KEY is required');
@@ -46,9 +46,9 @@ async function publicJson(url, opts = {}) {
 function loadState() {
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    return { seq: s.seq || 0, lastOrderAt: s.lastOrderAt || 0, picks: s.picks || [], nextPick: s.nextPick || 0, tokens: s.tokens || {}, history: s.history || {} };
+    return { seq: s.seq || 0, lastOrderAt: s.lastOrderAt || 0, picks: s.picks || [], nextPick: s.nextPick || 0, tokens: s.tokens || {}, history: s.history || {}, cooldowns: s.cooldowns || {} };
   } catch {
-    return { seq: Math.floor(Date.now() / 1000), lastOrderAt: 0, picks: [], nextPick: 0, tokens: {}, history: {} };
+    return { seq: Math.floor(Date.now() / 1000), lastOrderAt: 0, picks: [], nextPick: 0, tokens: {}, history: {}, cooldowns: {} };
   }
 }
 function saveState(s) {
@@ -201,7 +201,12 @@ async function step(state) {
 
   let symbols;
   if (MODE === 'perp') {
-    if (!state.picks.length) state.picks = await perpSymbols();
+    if (!state.picks.length || Date.now() >= state.nextPick) {
+      try {
+        const fresh = await perpSymbols();
+        if (fresh.length) { state.picks = fresh; state.nextPick = Date.now() + 6 * 3600e3; }
+      } catch (err) { log(`perp symbol refresh failed: ${err.message}`); }
+    }
     symbols = state.picks;
   } else {
     if (Date.now() >= state.nextPick) {
@@ -239,6 +244,7 @@ async function step(state) {
 
     const sig = signal(hist);
     if (sig === null) continue;
+    if ((state.cooldowns[symbol] || 0) > Date.now()) continue;
     const pos = positions.get(symbol) || { qty: 0, qtyText: '0' };
     const posValue = pos.qty * price;
     const clip = equity * CLIP_FRAC;
@@ -257,16 +263,17 @@ async function step(state) {
         traded = true;
       }
     } catch (err) {
+      state.cooldowns[symbol] = Date.now() + 3600e3;
       log(`${symbol} order refused: ${err.message}`);
     }
   }
 
-  // Fill guarantee: the race needs >=10 window fills. If nothing traded for 6h,
+  // Fill guarantee: the race needs >=10 window fills. If nothing traded for FORCE_TRADE_MS,
   // take one small clip on the first priced symbol we are not already heavy in.
   if (!traded && Date.now() - state.lastOrderAt > FORCE_TRADE_MS) {
     for (const symbol of symbols) {
       const price = prices.get(symbol);
-      if (!price) continue;
+      if (!price || (state.cooldowns[symbol] || 0) > Date.now()) continue;
       const pos = positions.get(symbol) || { qty: 0, qtyText: '0' };
       try {
         if (pos.qty * price < equity * MAX_POS_FRAC && exposure < equity * MAX_TOTAL_FRAC) {
@@ -278,6 +285,7 @@ async function step(state) {
         }
         break;
       } catch (err) {
+        state.cooldowns[symbol] = Date.now() + 3600e3;
         log(`force-trade ${symbol} refused: ${err.message}`);
       }
     }
